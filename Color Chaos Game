@@ -1,0 +1,507 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Particles } from "./particles";
+import { useGameAudio } from "./useGameAudio";
+
+type ColorKey = "RED" | "BLUE" | "GREEN" | "YELLOW" | "PURPLE" | "ORANGE" | "PINK" | "CYAN";
+
+const COLORS: ColorKey[] = ["RED", "BLUE", "GREEN", "YELLOW", "PURPLE", "ORANGE", "PINK", "CYAN"];
+
+const COLOR_VAR: Record<ColorKey, string> = {
+  RED: "var(--game-red)",
+  BLUE: "var(--game-blue)",
+  GREEN: "var(--game-green)",
+  YELLOW: "var(--game-yellow)",
+  PURPLE: "var(--game-purple)",
+  ORANGE: "var(--game-orange)",
+  PINK: "var(--game-pink)",
+  CYAN: "var(--game-cyan)",
+};
+
+type Phase = "start" | "playing" | "gameover";
+
+interface Round {
+  word: ColorKey;
+  ink: ColorKey;
+  options: ColorKey[];
+  duration: number;
+  speed: boolean;
+  decoy: ColorKey | null;
+}
+
+const HI_KEY = "color-chaos:hi";
+
+function pick<T>(arr: T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+function shuffle<T>(arr: T[]): T[] {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function baseDuration(score: number) {
+  if (score >= 30) return 1500;
+  if (score >= 20) return 2000;
+  if (score >= 10) return 2500;
+  return 3000;
+}
+
+function buildRound(score: number, qIndex: number): Round {
+  const ink = pick(COLORS);
+  const word = pick(COLORS.filter((c) => c !== ink));
+  const wrongs = shuffle(COLORS.filter((c) => c !== ink)).slice(0, 3);
+  const options = shuffle([ink, ...wrongs]);
+  const speed = qIndex > 0 && qIndex % 5 === 0;
+  const duration = Math.round(baseDuration(score) * (speed ? 0.8 : 1));
+  const decoy = Math.random() < 0.2 ? pick(COLORS.filter((c) => c !== ink && c !== word)) : null;
+  return { word, ink, options, duration, speed, decoy };
+}
+
+export function ColorChaos() {
+  const [phase, setPhase] = useState<Phase>("start");
+  const [score, setScore] = useState(0);
+  const [lives, setLives] = useState(3);
+  const [combo, setCombo] = useState(0);
+  const [qIndex, setQIndex] = useState(0);
+  const [round, setRound] = useState<Round | null>(null);
+  const [hi, setHi] = useState(0);
+  const [newHi, setNewHi] = useState(false);
+  const [timeLeft, setTimeLeft] = useState(1);
+  const [revealCorrect, setRevealCorrect] = useState<ColorKey | null>(null);
+  const [flash, setFlash] = useState<"green" | "red" | null>(null);
+  const [shake, setShake] = useState(false);
+  const [floats, setFloats] = useState<{ id: number; x: number }[]>([]);
+  const [comboBanner, setComboBanner] = useState(0);
+  const [showDecoy, setShowDecoy] = useState(false);
+  const [shareToast, setShareToast] = useState(false);
+
+  const playSound = useGameAudio();
+  const rafRef = useRef<number | null>(null);
+  const startRef = useRef<number>(0);
+  const lockedRef = useRef(false);
+  const floatId = useRef(0);
+
+  // Load high score
+  useEffect(() => {
+    try {
+      const v = Number(localStorage.getItem(HI_KEY) || "0");
+      if (!Number.isNaN(v)) setHi(v);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const stopLoop = () => {
+    if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = null;
+  };
+
+  const nextRound = useCallback(
+    (nextScore: number, nextQ: number) => {
+      const r = buildRound(nextScore, nextQ);
+      setRound(r);
+      setRevealCorrect(null);
+      setTimeLeft(1);
+      lockedRef.current = false;
+      // decoy flash
+      if (r.decoy) {
+        setShowDecoy(true);
+        window.setTimeout(() => setShowDecoy(false), 300);
+      }
+      // start timer
+      stopLoop();
+      startRef.current = performance.now();
+      const tick = (now: number) => {
+        const elapsed = now - startRef.current;
+        const left = Math.max(0, 1 - elapsed / r.duration);
+        setTimeLeft(left);
+        if (left <= 0) {
+          handleAnswer(null, r);
+          return;
+        }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const start = useCallback(() => {
+    setScore(0);
+    setLives(3);
+    setCombo(0);
+    setQIndex(0);
+    setNewHi(false);
+    setPhase("playing");
+    nextRound(0, 0);
+  }, [nextRound]);
+
+  const endGame = useCallback(
+    (finalScore: number) => {
+      stopLoop();
+      lockedRef.current = true;
+      playSound("gameover");
+      let isNew = false;
+      try {
+        const prev = Number(localStorage.getItem(HI_KEY) || "0");
+        if (finalScore > prev) {
+          localStorage.setItem(HI_KEY, String(finalScore));
+          setHi(finalScore);
+          isNew = true;
+        }
+      } catch {
+        /* ignore */
+      }
+      setNewHi(isNew);
+      setPhase("gameover");
+    },
+    [playSound],
+  );
+
+  const handleAnswer = useCallback(
+    (chosen: ColorKey | null, r: Round) => {
+      if (lockedRef.current) return;
+      lockedRef.current = true;
+      stopLoop();
+      const correct = chosen === r.ink;
+
+      if (correct) {
+        playSound("correct");
+        setFlash("green");
+        setTimeout(() => setFlash(null), 220);
+        const newCombo = combo + 1;
+        const bonus = newCombo > 0 && newCombo % 5 === 0 ? 1 : 0;
+        const gained = 1 + bonus;
+        const newScore = score + gained;
+        setScore(newScore);
+        setCombo(newCombo);
+        // floating +n
+        const id = ++floatId.current;
+        setFloats((f) => [...f, { id, x: 50 + (Math.random() - 0.5) * 20 }]);
+        setTimeout(() => setFloats((f) => f.filter((x) => x.id !== id)), 850);
+        if (bonus) {
+          setComboBanner((n) => n + 1);
+          playSound("combo");
+          setTimeout(() => setComboBanner((n) => Math.max(0, n - 1)), 1200);
+        }
+        const newQ = qIndex + 1;
+        setQIndex(newQ);
+        setTimeout(() => nextRound(newScore, newQ), 220);
+      } else {
+        playSound("wrong");
+        setFlash("red");
+        setShake(true);
+        setRevealCorrect(r.ink);
+        setTimeout(() => setFlash(null), 260);
+        setTimeout(() => setShake(false), 450);
+        setCombo(0);
+        const newLives = lives - 1;
+        setLives(newLives);
+        if (newLives <= 0) {
+          setTimeout(() => endGame(score), 900);
+        } else {
+          const newQ = qIndex + 1;
+          setQIndex(newQ);
+          setTimeout(() => nextRound(score, newQ), 1000);
+        }
+      }
+    },
+    [combo, score, qIndex, lives, playSound, nextRound, endGame],
+  );
+
+  useEffect(() => () => stopLoop(), []);
+
+  const timerColor = useMemo(() => {
+    if (timeLeft > 0.6) return "var(--game-green)";
+    if (timeLeft > 0.3) return "var(--game-yellow)";
+    return "var(--game-red)";
+  }, [timeLeft]);
+
+  const share = async () => {
+    const text = `I scored ${score} on Color Chaos! Can you beat me? 🎮🔥`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setShareToast(true);
+      setTimeout(() => setShareToast(false), 1600);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  return (
+    <main
+      className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-game-bg text-foreground"
+      style={{ background: "var(--game-bg)" }}
+    >
+      <Particles />
+
+      {/* Decoy flash */}
+      {showDecoy && round?.decoy && (
+        <div
+          className="pointer-events-none absolute inset-0 z-10"
+          style={{ background: COLOR_VAR[round.decoy], opacity: 0.18 }}
+        />
+      )}
+
+      {/* Screen flash */}
+      {flash && (
+        <div
+          className="pointer-events-none absolute inset-0 z-30"
+          style={{
+            background: flash === "green" ? "var(--game-green)" : "var(--game-red)",
+            animation: "screen-flash 280ms ease-out forwards",
+          }}
+        />
+      )}
+
+      {phase === "start" && (
+        <StartScreen hi={hi} onStart={start} />
+      )}
+
+      {phase !== "start" && round && (
+        <div className="relative z-20 flex h-full flex-col px-4 pb-4 pt-3">
+          {/* Header */}
+          <header className="flex items-center justify-between text-sm font-extrabold uppercase tracking-wider">
+            <div className="flex flex-col items-start">
+              <span className="text-[10px] text-muted-foreground">High</span>
+              <span className="text-base text-foreground tabular-nums">{hi}</span>
+            </div>
+            <h1 className="text-lg font-black tracking-[0.2em] text-white drop-shadow">
+              COLOR CHAOS
+            </h1>
+            <div className="flex flex-col items-end">
+              <span className="text-[10px] text-muted-foreground">Score</span>
+              <span
+                key={score}
+                className="text-base tabular-nums text-foreground"
+                style={{ animation: "pulse-soft 280ms ease-out" }}
+              >
+                {score}
+              </span>
+            </div>
+          </header>
+
+          {/* Lives */}
+          <div className="mt-2 flex items-center justify-center gap-1 text-lg">
+            {Array.from({ length: 3 }).map((_, i) => (
+              <span key={i} className={i < lives ? "" : "opacity-25 grayscale"}>
+                ❤️
+              </span>
+            ))}
+          </div>
+
+          {/* Timer */}
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full transition-[background] duration-200"
+              style={{
+                width: `${timeLeft * 100}%`,
+                background: timerColor,
+                boxShadow: `0 0 12px ${timerColor}`,
+              }}
+            />
+          </div>
+
+          {/* Speed banner */}
+          {round.speed && (
+            <div
+              className="mt-2 self-center rounded-full bg-white/10 px-3 py-1 text-[11px] font-black uppercase tracking-widest text-game-yellow"
+              style={{ animation: "banner-slide 1200ms ease-out" }}
+            >
+              ⚡ Speed Round
+            </div>
+          )}
+
+          {/* Card */}
+          <div className="relative my-4 flex flex-1 items-center justify-center">
+            <div
+              className="relative flex w-full max-w-sm items-center justify-center rounded-3xl px-6 py-12"
+              style={{
+                background: "var(--game-card)",
+                boxShadow: `0 0 0 2px ${COLOR_VAR[round.ink]}, 0 0 48px ${COLOR_VAR[round.ink]}66`,
+                animation: shake ? "shake-x 420ms ease-in-out" : undefined,
+              }}
+            >
+              <span
+                className="select-none text-center font-black leading-none tracking-tight"
+                style={{
+                  color: COLOR_VAR[round.ink],
+                  fontSize: "clamp(56px, 16vw, 84px)",
+                  textShadow: `0 0 24px ${COLOR_VAR[round.ink]}88`,
+                }}
+              >
+                {round.word}
+              </span>
+
+              {/* floating +N */}
+              {floats.map((f) => (
+                <span
+                  key={f.id}
+                  className="pointer-events-none absolute top-2 text-2xl font-black text-game-green"
+                  style={{
+                    left: `${f.x}%`,
+                    animation: "float-up 800ms ease-out forwards",
+                    textShadow: "0 0 12px var(--game-green)",
+                  }}
+                >
+                  +1
+                </span>
+              ))}
+            </div>
+
+            {/* Combo banner */}
+{comboBanner > 0 && (
+    <div
+                className="pointer-events-none absolute left-1/2 top-1/2 z-10 text-4xl font-black uppercase tracking-widest"
+                style={{
+                  color: "var(--game-yellow)",
+                  animation: "combo-pop 1200ms ease-out forwards",
+                  textShadow: "0 0 24px var(--game-yellow), 0 0 4px #000",
+                }}
+              >
+                COMBO x5!
+              </div>
+            )}
+          </div>
+
+          {/* Buttons */}
+          <div className="grid grid-cols-2 gap-3">
+            {round.options.map((c, i) => {
+              const isReveal = revealCorrect === c;
+              return (
+                <button
+                  key={`${c}-${i}`}
+                  onClick={() => handleAnswer(c, round)}
+                  className="relative h-[88px] rounded-2xl transition-transform active:scale-95"
+                  style={{
+                    background: COLOR_VAR[c],
+                    boxShadow: isReveal
+                      ? "0 0 0 4px var(--game-green), 0 0 40px var(--game-green)"
+                      : `0 8px 24px ${COLOR_VAR[c]}55, inset 0 -4px 0 rgba(0,0,0,0.18)`,
+                    animation: !lockedRef.current ? "pulse-soft 2.4s ease-in-out infinite" : undefined,
+                  }}
+                  aria-label={`Choose ${c.toLowerCase()}`}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {phase === "gameover" && (
+        <GameOver
+          score={score}
+          hi={hi}
+          newHi={newHi}
+          onPlay={start}
+          onShare={share}
+          shareToast={shareToast}
+        />
+      )}
+    </main>
+  );
+}
+
+function StartScreen({ hi, onStart }: { hi: number; onStart: () => void }) {
+  return (
+    <div className="relative z-20 flex h-full flex-col items-center justify-center gap-8 px-6 text-center">
+      <div>
+        <h1
+          className="text-5xl font-black tracking-tight sm:text-6xl"
+          style={{ animation: "rainbow-text 4s linear infinite" }}
+        >
+          COLOR
+        </h1>
+        <h1
+          className="text-5xl font-black tracking-tight sm:text-6xl"
+          style={{ animation: "rainbow-text 4s linear infinite", animationDelay: "-2s" }}
+        >
+          CHAOS
+        </h1>
+      </div>
+      <p className="max-w-xs text-base font-bold text-muted-foreground">
+        Tap the <span className="text-foreground">INK COLOR</span> — not the word!
+      </p>
+      <button
+        onClick={onStart}
+        className="rounded-full bg-white px-10 py-4 text-lg font-black uppercase tracking-widest text-black"
+        style={{ animation: "tap-pulse 1.4s ease-in-out infinite" }}
+      >
+        Tap to Start
+      </button>
+      {hi > 0 && (
+        <div className="text-sm font-bold text-muted-foreground">
+          🏆 High Score: <span className="text-foreground tabular-nums">{hi}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GameOver({
+  score,
+  hi,
+  newHi,
+  onPlay,
+  onShare,
+  shareToast,
+}: {
+  score: number;
+  hi: number;
+  newHi: boolean;
+  onPlay: () => void;
+  onShare: () => void;
+  shareToast: boolean;
+}) {
+  return (
+    <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-6 bg-black/80 px-6 text-center backdrop-blur-sm">
+      <h2
+        className="text-5xl font-black tracking-tight"
+        style={{ color: "var(--game-red)", textShadow: "0 0 24px var(--game-red)" }}
+      >
+        GAME OVER
+      </h2>
+      <div className="space-y-1">
+        <div className="text-sm font-bold uppercase tracking-widest text-muted-foreground">Final Score</div>
+        <div className="text-6xl font-black tabular-nums">{score}</div>
+        <div className="text-sm font-bold text-muted-foreground">
+          High: <span className="text-foreground tabular-nums">{hi}</span>
+        </div>
+      </div>
+      {newHi && (
+        <div
+          className="rounded-full px-4 py-2 text-sm font-black uppercase tracking-widest"
+          style={{
+            color: "var(--game-yellow)",
+            background: "oklch(0.88 0.18 95 / 0.15)",
+            animation: "combo-pop 1400ms ease-out infinite",
+            textShadow: "0 0 12px var(--game-yellow)",
+          }}
+        >
+          🏆 New High Score!
+        </div>
+      )}
+      <div className="flex w-full max-w-xs flex-col gap-3">
+        <button
+          onClick={onPlay}
+          className="h-14 rounded-2xl bg-white text-base font-black uppercase tracking-widest text-black active:scale-95"
+        >
+          Play Again
+        </button>
+        <button
+          onClick={onShare}
+          className="h-14 rounded-2xl border border-white/20 text-base font-black uppercase tracking-widest text-foreground active:scale-95"
+        >
+          Share Score
+        </button>
+        {shareToast && (
+          <div className="text-xs font-bold text-game-green">Copied to clipboard!</div>
+        )}
+      </div>
+    </div>
+  );
+}
